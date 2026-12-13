@@ -535,7 +535,8 @@ enum Desktop {
             let sql = "SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1"
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { continue }
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, nil)
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            _ = id.withCString { sqlite3_bind_text(stmt, 1, $0, -1, transient) }
             if sqlite3_step(stmt) == SQLITE_ROW, let cstr = sqlite3_column_text(stmt, 0) {
                 let title = String(cString: cstr).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !title.isEmpty { return (title, id) }
@@ -596,7 +597,8 @@ struct IslandView: View {
     @ViewBuilder private var headline: some View {
         switch model.headline {
         case .session(let s):
-            line(s, highlight: s.id == model.announced && s.done != nil)
+            let announcing = s.id == model.announced && s.done != nil && model.now.timeIntervalSince(model.announcedAt) < model.announceDuration
+            line(s, highlight: announcing, inList: false)
                 .frame(height: 32)
         case .count(let n):
             let live = model.live
@@ -623,7 +625,7 @@ struct IslandView: View {
             let divider = Rectangle().fill(.white.opacity(0.12)).frame(height: 1).padding(.horizontal, 8)
             if !model.upward { divider.padding(.bottom, 4) }
             ForEach(Array(extra.enumerated()), id: \.offset) { _, s in
-                line(s).frame(height: Model.rowHeight)
+                line(s, inList: true).frame(height: Model.rowHeight)
             }
             if model.upward { divider.padding(.top, 4) }
         } else if model.showingPreview, case .session(let s) = model.headline {
@@ -662,18 +664,14 @@ struct IslandView: View {
     }
 
     /// Bir oturumun satırı: yıldız ya da onay, sohbetin adı, gri olarak o anki iş, süre (biten satırda fare üstündeyken ×).
-    /// Üzerinde durulan satır beyaz hapla, son seçilen satır ise platform renginde sol şerit ve hafif zeminle belirginleşir.
-    private func line(_ s: Model.Session, highlight: Bool = false) -> some View {
+    /// Yalnız çoklu listede sade, kenarlıksız vurgu uygulanır; üst satır saf siyah kalır.
+    private func line(_ s: Model.Session, highlight: Bool = false, inList: Bool = false) -> some View {
         let hovered = model.hoveredID == s.id
-        let selected = model.selectedID == s.id && (model.expanded || model.sessions.count > 1)
-        let accent = s.source == .agy ? geminiBlue : orange
-        let bg: Color = hovered
-            ? (selected ? accent.opacity(0.28) : .white.opacity(0.16))
-            : (selected ? accent.opacity(0.16) : .clear)
-        let border: Color = hovered
-            ? (selected ? accent.opacity(0.55) : .white.opacity(0.24))
-            : (selected ? accent.opacity(0.32) : .clear)
-        let labelColor: Color = highlight ? .green : .white.opacity(hovered || selected ? 0.78 : 0.55)
+        let selected = inList && model.selectedID == s.id
+        let showHoverBg = inList && hovered
+        let bg: Color = showHoverBg ? .white.opacity(0.14) : (selected ? .white.opacity(0.06) : .clear)
+        let titleColor: Color = (!inList || hovered || selected) ? .white : .white.opacity(0.84)
+        let labelColor: Color = highlight ? .green : .white.opacity(showHoverBg ? 0.78 : 0.52)
 
         return HStack(spacing: 8) {
             HStack(spacing: 10) {
@@ -682,7 +680,7 @@ struct IslandView: View {
                 } else {
                     spinnerView(s.source)
                 }
-                Text(s.name).foregroundColor(.white).lineLimit(1).truncationMode(.tail).layoutPriority(1)
+                Text(s.name).foregroundColor(titleColor).lineLimit(1).truncationMode(.tail).layoutPriority(1)
                 Text(s.label).foregroundColor(labelColor).lineLimit(1).truncationMode(.tail)
                     .fixedSize(horizontal: s.done != nil, vertical: false)   // "Bitti" kesilmesin; uzun ad kısalır
                 Spacer(minLength: 8)
@@ -697,14 +695,14 @@ struct IslandView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(.white.opacity(0.75))
+                        .foregroundColor(.white.opacity(0.70))
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .layoutPriority(2)
             } else {
-                Text(elapsed(s)).foregroundColor(.white.opacity(hovered || selected ? 0.8 : 0.55)).monospacedDigit().lineLimit(1).fixedSize()
+                Text(elapsed(s)).foregroundColor(.white.opacity(showHoverBg ? 0.80 : 0.52)).monospacedDigit().lineLimit(1).fixedSize()
                     .layoutPriority(2)
                     .contentShape(Rectangle())
                     .onTapGesture { open(s) }
@@ -712,24 +710,8 @@ struct IslandView: View {
         }
         .padding(.horizontal, 8)
         .frame(maxHeight: .infinity)
-        .padding(.vertical, 2)
-        .background {
-            RoundedRectangle(cornerRadius: 7)
-                .fill(bg)
-                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(border, lineWidth: 0.75))
-                .overlay(alignment: .leading) {
-                    if selected {
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(accent)
-                            .frame(width: 3)
-                            .padding(.vertical, 5)
-                            .padding(.leading, 1.5)
-                    }
-                }
-                .padding(.vertical, 1.5)
-        }
-        .animation(.easeOut(duration: 0.12), value: hovered)
-        .animation(.easeOut(duration: 0.15), value: selected)
+        .background(RoundedRectangle(cornerRadius: 6).fill(bg).padding(.vertical, 1.5))
+        .animation(.easeOut(duration: 0.10), value: showHoverBg)
     }
 
     private func spinnerView(_ source: Model.Source, width: CGFloat = 16) -> some View {
