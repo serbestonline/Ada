@@ -308,7 +308,8 @@ final class Model: ObservableObject {
     @Published var floating = false                  // tepeden koparılmış kapsül: üstü düz, altı az yuvarlak
     @Published var upward = false                    // kapsül ekranın altındaysa liste yukarı açılır
     @Published var snapping = false                  // sürüklenen kapsül tepedeki yapışma alanında
-    @Published var hoveredID: String? = nil          // farenin üstünde durduğu satır (bitenlerde × gösterilir)
+    @Published var hoveredID: String? = nil          // farenin üstünde durduğu satır (vurgulanır; bitenlerde × gösterilir)
+    @Published var selectedID: String? = nil         // en son tıklanıp seçilen oturum
     var dragging = false, draggedAt = Date.distantPast
     var onDrag: ((Bool) -> Void)?                    // true: sürükleniyor, false: bırakıldı
     var onDismiss: (() -> Void)?                     // satır kapatılınca pencereyi tazele
@@ -392,8 +393,11 @@ final class Model: ObservableObject {
         if announced == id { announced = nil; announcedAt = .distantPast }
         if previewID == id { previewID = nil; previewWords = []; previewFull = ""; previewAt = .distantPast }
         if hoveredID == id { hoveredID = nil }
+        if selectedID == id { selectedID = nil }
         now = Date()
     }
+
+    static let rowHeight: CGFloat = 28
 
     /// Panelin üst kenarından aşağı y pikseldeki oturumu döndürür (aktif olmayan pencerede fare ve sağ tık için).
     func sessionAt(yFromTop y: CGFloat, height: CGFloat) -> Session? {
@@ -405,7 +409,7 @@ final class Model: ObservableObject {
             }
             if !items.isEmpty {
                 let listTop = topInset + 37
-                let idx = Int((y - listTop) / 26)
+                let idx = Int((y - listTop) / Self.rowHeight)
                 if y >= listTop && idx >= 0 && idx < items.count { return items[idx] }
             }
             return nil
@@ -415,8 +419,8 @@ final class Model: ObservableObject {
                 return nil
             }
             if !items.isEmpty {
-                let listTop = height - 37 - CGFloat(items.count) * 26
-                let idx = Int((y - listTop) / 26)
+                let listTop = height - 37 - CGFloat(items.count) * Self.rowHeight
+                let idx = Int((y - listTop) / Self.rowHeight)
                 if y >= listTop && idx >= 0 && idx < items.count { return items[idx] }
             }
             return nil
@@ -471,7 +475,7 @@ final class Model: ObservableObject {
     func islandSize(notch: CGFloat, inset: CGFloat) -> CGSize {
         let more = expanded ? CGFloat(extra.count) : 0
         if more > 0 {
-            return CGSize(width: max(400, notch + 60), height: inset + 32 + 5 + more * 26 + 6)
+            return CGSize(width: max(400, notch + 60), height: inset + 32 + 5 + more * Self.rowHeight + 6)
         }
         if showingPreview {
             return CGSize(width: max(400, notch + 60), height: inset + 32 + previewHeight)
@@ -574,7 +578,7 @@ struct IslandView: View {
             }
         }
         .font(.system(size: 13, weight: .semibold))
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 10)
         .padding(.top, model.topInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(shape.fill(.black))
@@ -607,6 +611,7 @@ struct IslandView: View {
                 Text(T("\(n) sohbet çalışıyor", "\(n) chats running")).foregroundColor(.white).lineLimit(1)
                 Spacer(minLength: 8)
             }
+            .padding(.horizontal, 8)
             .frame(height: 32).contentShape(Rectangle()).onTapGesture { open(live.max { $0.updated < $1.updated }) }
         case .none: EmptyView()
         }
@@ -615,10 +620,10 @@ struct IslandView: View {
     @ViewBuilder private var secondary: some View {
         let extra = model.expanded ? model.extra : []
         if !extra.isEmpty {
-            let divider = Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
+            let divider = Rectangle().fill(.white.opacity(0.12)).frame(height: 1).padding(.horizontal, 8)
             if !model.upward { divider.padding(.bottom, 4) }
             ForEach(Array(extra.enumerated()), id: \.offset) { _, s in
-                line(s).frame(height: 26)
+                line(s).frame(height: Model.rowHeight)
             }
             if model.upward { divider.padding(.top, 4) }
         } else if model.showingPreview, case .session(let s) = model.headline {
@@ -628,7 +633,7 @@ struct IslandView: View {
 
     /// Bitiş sonrası cevabın ilk cümlesi: ayrı bir alt (veya kapsül alttaysa üst) satırda kelime kelime hızlıca akar.
     private func previewBand(for s: Model.Session) -> some View {
-        let divider = Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
+        let divider = Rectangle().fill(.white.opacity(0.12)).frame(height: 1).padding(.horizontal, 8)
         return VStack(alignment: .leading, spacing: 0) {
             if !model.upward { divider.padding(.bottom, 5) }
             TimelineView(.periodic(from: .now, by: 0.04)) { ctx in
@@ -640,6 +645,7 @@ struct IslandView: View {
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .padding(.horizontal, 8)
             .padding(.bottom, model.upward ? 5 : 8)
             .padding(.top, model.upward ? 6 : 0)
             if model.upward { divider.padding(.bottom, 4) }
@@ -648,15 +654,28 @@ struct IslandView: View {
         .onTapGesture { open(s) }
     }
 
-    /// Sürüklemenin sonundaki bırakış sohbeti açmasın.
+    /// Sürüklemenin sonundaki bırakış sohbeti açmasın; tıklanan sohbeti seçili olarak işaretler.
     private func open(_ s: Model.Session?) {
         guard !model.dragging, Date().timeIntervalSince(model.draggedAt) > 0.3 else { return }
+        if let s { model.selectedID = s.id }
         Desktop.open(s)
     }
 
     /// Bir oturumun satırı: yıldız ya da onay, sohbetin adı, gri olarak o anki iş, süre (biten satırda fare üstündeyken ×).
+    /// Üzerinde durulan satır beyaz hapla, son seçilen satır ise platform renginde sol şerit ve hafif zeminle belirginleşir.
     private func line(_ s: Model.Session, highlight: Bool = false) -> some View {
-        HStack(spacing: 8) {
+        let hovered = model.hoveredID == s.id
+        let selected = model.selectedID == s.id && (model.expanded || model.sessions.count > 1)
+        let accent = s.source == .agy ? geminiBlue : orange
+        let bg: Color = hovered
+            ? (selected ? accent.opacity(0.28) : .white.opacity(0.16))
+            : (selected ? accent.opacity(0.16) : .clear)
+        let border: Color = hovered
+            ? (selected ? accent.opacity(0.55) : .white.opacity(0.24))
+            : (selected ? accent.opacity(0.32) : .clear)
+        let labelColor: Color = highlight ? .green : .white.opacity(hovered || selected ? 0.78 : 0.55)
+
+        return HStack(spacing: 8) {
             HStack(spacing: 10) {
                 if s.done != nil {
                     Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
@@ -664,33 +683,53 @@ struct IslandView: View {
                     spinnerView(s.source)
                 }
                 Text(s.name).foregroundColor(.white).lineLimit(1).truncationMode(.tail).layoutPriority(1)
-                Text(s.label).foregroundColor(highlight ? .green : .white.opacity(0.55)).lineLimit(1).truncationMode(.tail)
+                Text(s.label).foregroundColor(labelColor).lineLimit(1).truncationMode(.tail)
                     .fixedSize(horizontal: s.done != nil, vertical: false)   // "Bitti" kesilmesin; uzun ad kısalır
                 Spacer(minLength: 8)
             }
             .contentShape(Rectangle())
             .onTapGesture { open(s) }
 
-            if s.done != nil && model.hoveredID == s.id {
+            if s.done != nil && hovered {
                 Button {
                     model.dismiss(s.id)
                     model.onDismiss?()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(.white.opacity(0.65))
+                        .foregroundColor(.white.opacity(0.75))
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .layoutPriority(2)
             } else {
-                Text(elapsed(s)).foregroundColor(.white.opacity(0.55)).monospacedDigit().lineLimit(1).fixedSize()
+                Text(elapsed(s)).foregroundColor(.white.opacity(hovered || selected ? 0.8 : 0.55)).monospacedDigit().lineLimit(1).fixedSize()
                     .layoutPriority(2)
                     .contentShape(Rectangle())
                     .onTapGesture { open(s) }
             }
         }
+        .padding(.horizontal, 8)
+        .frame(maxHeight: .infinity)
+        .padding(.vertical, 2)
+        .background {
+            RoundedRectangle(cornerRadius: 7)
+                .fill(bg)
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(border, lineWidth: 0.75))
+                .overlay(alignment: .leading) {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(accent)
+                            .frame(width: 3)
+                            .padding(.vertical, 5)
+                            .padding(.leading, 1.5)
+                    }
+                }
+                .padding(.vertical, 1.5)
+        }
+        .animation(.easeOut(duration: 0.12), value: hovered)
+        .animation(.easeOut(duration: 0.15), value: selected)
     }
 
     private func spinnerView(_ source: Model.Source, width: CGFloat = 16) -> some View {
@@ -1020,18 +1059,18 @@ enum Chime {
                 m.sessions["a"]!.title = "Houra break screen ve session editing"
                 m.sessions["b"] = .init(label: "Web'de arıyor", project: "Sebo Mind Base", start: t - 120, updated: t, done: nil,
                                         id: "b", title: "Gemini API ADA Entegrasyonu", source: .agy)
-                m.expanded = true
+                m.expanded = true; m.selectedID = "b"; m.hoveredID = "a"
                 return m
-            }()).frame(width: 400, height: 32 + 5 + 2 * 26 + 6)
+            }()).frame(width: 400, height: 32 + 5 + 2 * Model.rowHeight + 6)
             // Kapsül: tek sohbet, fareyle aşağı açılan ve ekranın altında yukarı açılan liste.
             ForEach([false, true], id: \.self) { up in
                 IslandView(model: {
                     let m = model("Düzenliyor · main.swift", done: false, inset: 0)
                     m.sessions["b"] = .init(label: "Çalıştırıyor · Render", project: "psyleri", start: t - 400, updated: t, id: "b", title: "psyleri önizleme")
                     m.sessions["c"] = .init(label: "Bitti", project: "Houra", start: t - 900, updated: t - 60, done: t - 60, id: "c", title: "Houra esneme")
-                    m.floating = true; m.expanded = true; m.upward = up; m.hoveredID = "c"
+                    m.floating = true; m.expanded = true; m.upward = up; m.selectedID = "b"; m.hoveredID = "c"
                     return m
-                }()).frame(width: 400, height: 32 + 5 + 3 * 26 + 6)
+                }()).frame(width: 400, height: 32 + 5 + 3 * Model.rowHeight + 6)
             }
             IslandView(model: { let m = model("Bitti", done: true, inset: 0); m.floating = true; return m }()).frame(width: 340, height: 32)
         }.padding(24).background(Color(red: 0.02, green: 0.05, blue: 0.3))
