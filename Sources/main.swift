@@ -1,8 +1,9 @@
 import AppKit
+import SQLite3
 import SwiftUI
 
-// Ada: Claude Code çalışırken ekranın tepesinde, çentiğin altında duran küçük siyah ada.
-// Aynı ikili iki iş görür: "Ada hook" Claude Code kancasından gelen olayı yayınlar,
+// Ada: Claude Code ve Gemini Antigravity (AGY) çalışırken ekranın tepesinde, çentiğin altında duran küçük siyah ada.
+// Aynı ikili iki iş görür: "Ada hook" Claude Code, "Ada agy <Olay>" Antigravity kancasından gelen olayı yayınlar,
 // argümansız açılınca da olayları dinleyip adayı çizer.
 
 enum Ada {
@@ -10,6 +11,7 @@ enum Ada {
     static let event = Notification.Name("com.serbest.ada.event")
     static let flashAfter: TimeInterval = 20     // bundan kısa turlarda ekran yanmaz, yalnız çan çalar
     static let claude = "com.anthropic.claudefordesktop"
+    static let gemini = "com.google.GeminiMacOS"
     static let announceFor: TimeInterval = 4      // biten oturum adanın en üstünde bu kadar duyurulur
     static let listedFor: TimeInterval = 12 * 3600    // açılan listede bundan eski oturumlar görünmez
     /// Etiket dili: ADA_LANG ya da sistem dili; Türkçe dışında İngilizce.
@@ -21,8 +23,11 @@ func T(_ tr: String, _ en: String) -> String { Ada.turkish ? tr : en }
 
 switch CommandLine.arguments.dropFirst().first {
 case "hook": Hook.run(); exit(0)
+case "agy": Hook.runAgy(CommandLine.arguments.dropFirst(2).first ?? ""); exit(0)
 case "selftest": Hook.selftest(); exit(0)
-case "title": print(Desktop.info(CommandLine.arguments[2]) as Any); exit(0)
+case "title":
+    let id = CommandLine.arguments[2]
+    print(String(describing: Desktop.info(id) ?? Desktop.agyInfo(id))); exit(0)
 case "record": MainActor.assumeIsolated { Media.record(CommandLine.arguments[2], CommandLine.arguments[3]) }; exit(0)
 case "snapshot": MainActor.assumeIsolated { Snapshot.write(CommandLine.arguments[2]) }; exit(0)
 default: break
@@ -31,22 +36,50 @@ default: break
 // MARK: - Kanca modu
 
 enum Hook {
+    static func ensureRunning() {
+        guard NSRunningApplication.runningApplications(withBundleIdentifier: Ada.bundleID).isEmpty else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-g", Bundle.main.bundlePath]
+        try? p.run(); p.waitUntilExit()
+        usleep(800_000)                          // ada dinlemeye başlamadan yayınlanan olay kaybolmasın
+    }
+
     static func run() {
         let data = FileHandle.standardInput.readDataToEndOfFile()
         guard let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let event = j["hook_event_name"] as? String,
               let session = j["session_id"] as? String else { return }
-        if NSRunningApplication.runningApplications(withBundleIdentifier: Ada.bundleID).isEmpty {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            p.arguments = ["-g", Bundle.main.bundlePath]
-            try? p.run(); p.waitUntilExit()
-            usleep(800_000)                          // ada dinlemeye başlamadan yayınlanan olay kaybolmasın
-        }
+        ensureRunning()
         let project = URL(fileURLWithPath: j["cwd"] as? String ?? "").lastPathComponent
         DistributedNotificationCenter.default().postNotificationName(
             Ada.event, object: nil,
-            userInfo: ["event": event, "session": session, "label": label(event, j), "project": project],
+            userInfo: ["event": event, "session": session, "label": label(event, j), "project": project, "source": "claude"],
+            deliverImmediately: true)
+    }
+
+    static func runAgy(_ event: String) {
+        // AGY kancaları stdout'ta her zaman geçerli JSON bekler; erken dönüşte bile oturumu bloklamasın.
+        defer {
+            print(event == "PreToolUse" ? #"{"decision":"allow"}"# : "{}")
+            fflush(stdout)
+        }
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        guard !event.isEmpty,
+              let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let session = j["conversationId"] as? String, !session.isEmpty else { return }
+        ensureRunning()
+        let workspaces = j["workspacePaths"] as? [String] ?? []
+        let project = workspaces.first.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+        let mappedEvent: String
+        if event == "Stop", (j["terminationReason"] as? String) == "USER_CANCELED" {
+            mappedEvent = "Cancel"
+        } else {
+            mappedEvent = event
+        }
+        DistributedNotificationCenter.default().postNotificationName(
+            Ada.event, object: nil,
+            userInfo: ["event": mappedEvent, "session": session, "label": agyLabel(event, j), "project": project, "source": "agy"],
             deliverImmediately: true)
     }
 
@@ -73,6 +106,37 @@ enum Hook {
         }
     }
 
+    static func agyLabel(_ event: String, _ j: [String: Any]) -> String {
+        guard event == "PreToolUse" else { return T("Düşünüyor", "Thinking") }
+        let call = j["toolCall"] as? [String: Any] ?? [:]
+        let args = call["args"] as? [String: Any] ?? [:]
+        let tool = (call["name"] as? String ?? "").lowercased()
+        let file = (args["Path"] ?? args["AbsolutePath"] ?? args["TargetFile"] ?? args["File"] ?? args["file_path"]) as? String
+        let name = file.map { URL(fileURLWithPath: $0).lastPathComponent }
+        switch tool {
+        case "edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "write_to_file":
+            return join(T("Düzenliyor", "Editing"), name)
+        case "read_file", "view_file", "view_file_outline", "view_code_item":
+            return join(T("Okuyor", "Reading"), name)
+        case "run_command", "command_status", "send_command_input", "read_terminal":
+            return join(T("Çalıştırıyor", "Running"), args["toolSummary"] as? String)
+        case "grep_search", "find_by_name", "list_dir", "list_resources":
+            return T("Arıyor", "Searching")
+        case "search_web", "read_url_content", "browser_subagent":
+            return T("Web'de arıyor", "Browsing the web")
+        case let t where t.hasPrefix("browser_"):
+            return T("Web'de arıyor", "Browsing the web")
+        case "invoke_subagent", "define_subagent", "manage_subagents", "send_message":
+            return join(T("Ajan çalışıyor", "Running an agent"), args["Role"] as? String)
+        case "ask_question":
+            return T("Sana soruyor", "Asking you")
+        case "generate_image":
+            return T("Görsel üretiyor", "Generating image")
+        default:
+            return T("Çalışıyor", "Working")
+        }
+    }
+
     static func join(_ verb: String, _ detail: String?) -> String {
         guard let d = detail, !d.isEmpty else { return verb }
         return "\(verb) · \(d)"
@@ -87,6 +151,22 @@ enum Hook {
         precondition(pre("mcp__x__y", [:]) == "Çalışıyor")
         precondition(label("PostToolUse", [:]) == "Düşünüyor")
         precondition(label("Notification", [:]) == "Onayını bekliyor")
+
+        func agyPre(_ tool: String, _ args: [String: Any]) -> String {
+            agyLabel("PreToolUse", ["toolCall": ["name": tool, "args": args]])
+        }
+        precondition(agyPre("edit_file", ["Path": "/a/b/main.swift"]) == "Düzenliyor · main.swift")
+        precondition(agyPre("read_file", ["Path": "/a/b/Ada.md"]) == "Okuyor · Ada.md")
+        precondition(agyPre("run_command", ["CommandLine": "ls", "toolSummary": "List files"]) == "Çalıştırıyor · List files")
+        precondition(agyPre("run_command", ["CommandLine": "ls"]) == "Çalıştırıyor")
+        precondition(agyPre("search_web", ["query": "swift"]) == "Web'de arıyor")
+        precondition(agyPre("browser_click", [:]) == "Web'de arıyor")
+        precondition(agyPre("invoke_subagent", ["Role": "Codebase Researcher"]) == "Ajan çalışıyor · Codebase Researcher")
+        precondition(agyPre("ask_question", [:]) == "Sana soruyor")
+        precondition(agyPre("generate_image", [:]) == "Görsel üretiyor")
+        precondition(agyPre("unknown_tool", [:]) == "Çalışıyor")
+        precondition(agyLabel("PreInvocation", [:]) == "Düşünüyor")
+        precondition(agyLabel("PostToolUse", [:]) == "Düşünüyor")
         print("selftest ok")
     }
 }
@@ -94,11 +174,13 @@ enum Hook {
 // MARK: - Durum
 
 final class Model: ObservableObject {
+    enum Source: String { case claude, agy }
+
     struct Session {
         var label: String; var project: String; var start: Date; var updated: Date; var done: Date?
-        var id = "", title: String? = nil, localID: String? = nil
+        var id = "", title: String? = nil, localID: String? = nil, source: Source = .claude
         /// Masaüstündeki sohbetin adı; terminal oturumunda klasörün adı.
-        var name: String { title ?? (project.isEmpty ? "Claude" : project) }
+        var name: String { title ?? (project.isEmpty ? (source == .agy ? "Gemini" : "Claude") : project) }
     }
 
     @Published var sessions: [String: Session] = [:]
@@ -144,6 +226,7 @@ final class Model: ObservableObject {
     func handle(_ info: [AnyHashable: Any]) {
         guard let event = info["event"] as? String, let id = info["session"] as? String else { return }
         let label = info["label"] as? String ?? "", project = info["project"] as? String ?? ""
+        let source = Source(rawValue: info["source"] as? String ?? "") ?? sessions[id]?.source ?? .claude
         let t = Date()
         switch event {
         case "Stop":
@@ -154,15 +237,21 @@ final class Model: ObservableObject {
             fill(id)                                 // sohbetin adı ilk turdan sonra konur
             Chime.play()
             if t.timeIntervalSince(s.start) >= Ada.flashAfter { ScreenPulse.flash() }
+        case "Cancel":
+            guard var s = sessions[id], s.done == nil else { return }
+            s.done = t; s.updated = t; s.label = T("Durduruldu", "Stopped")
+            sessions[id] = s
+            fill(id)
         case "SessionEnd":
             sessions[id] = nil
         default:
             if event == "UserPromptSubmit" || sessions[id]?.done != nil || sessions[id] == nil {
                 let old = sessions[id]
                 sessions[id] = Session(label: label, project: project, start: t, updated: t, done: nil,
-                                       id: id, title: old?.title, localID: old?.localID)
+                                       id: id, title: old?.title, localID: old?.localID, source: source)
             } else {
-                sessions[id]!.label = label; sessions[id]!.updated = t
+                sessions[id]!.label = label; sessions[id]!.updated = t; sessions[id]!.source = source
+                if sessions[id]!.project.isEmpty && !project.isEmpty { sessions[id]!.project = project }
             }
             if sessions[id]?.title == nil { fill(id) }
         }
@@ -175,17 +264,25 @@ final class Model: ObservableObject {
     }
 
     func fill(_ id: String) {
-        guard let i = Desktop.info(id) else { return }
-        sessions[id]?.title = i.title; sessions[id]?.localID = i.localID
+        guard let source = sessions[id]?.source else { return }
+        let i = source == .agy ? Desktop.agyInfo(id) : Desktop.info(id)
+        guard let i else { return }
+        if let title = i.title, !title.isEmpty { sessions[id]?.title = title }
+        sessions[id]?.localID = i.localID
     }
 }
 
-/// Claude masaüstü uygulamasının oturum kayıtları: sohbetin adı ve onu açan bağlantı.
+/// Claude ve Gemini masaüstü uygulamalarının oturum kayıtları: sohbetin adı ve onu açan bağlantı.
 enum Desktop {
     static let root = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Claude/claude-code-sessions")
+    static let agyDBs = ["antigravity", "antigravity-cli", "antigravity-ide"].map {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/\($0)/conversation_summaries.db").path
+    }
     private static var paths: [String: URL] = [:]
     private static var missedAt: [String: Date] = [:] // kaydı bulunamayan oturum en çok 30 sn'de bir yeniden aranır
+    private static var agyMissedAt: [String: Date] = [:]
 
     static func info(_ cli: String) -> (title: String?, localID: String)? {
         // Yeni açılan sohbetin kaydına oturum kimliği biraz sonra yazılır; terminal oturumlarının hiç kaydı yoktur.
@@ -203,8 +300,39 @@ enum Desktop {
         return (j["title"] as? String, local)
     }
 
-    /// Masaüstü sohbetini açar; terminal oturumunda yalnız Claude'u öne getirir.
+    /// AGY sohbet başlığını conversation_summaries.db içinden salt okunur olarak çeker.
+    static func agyInfo(_ id: String) -> (title: String?, localID: String)? {
+        guard Date().timeIntervalSince(agyMissedAt[id] ?? .distantPast) > 30 else { return nil }
+        for path in agyDBs where FileManager.default.fileExists(atPath: path) {
+            var db: OpaquePointer?
+            guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+                if let db { sqlite3_close(db) }
+                continue
+            }
+            defer { sqlite3_close(db) }
+            sqlite3_busy_timeout(db, 100)
+            var stmt: OpaquePointer?
+            let sql = "SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { continue }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, nil)
+            if sqlite3_step(stmt) == SQLITE_ROW, let cstr = sqlite3_column_text(stmt, 0) {
+                let title = String(cString: cstr).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !title.isEmpty { return (title, id) }
+            }
+        }
+        agyMissedAt[id] = Date()
+        return nil
+    }
+
+    /// Masaüstü sohbetini açar; AGY ve terminal oturumlarında ilgili uygulamayı öne getirir.
     static func open(_ s: Model.Session?) {
+        if s?.source == .agy {
+            if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Ada.gemini) {
+                NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration())
+            }
+            return
+        }
         if let id = s?.localID, let url = URL(string: "claude://code/continue?session=\(id)") {
             NSWorkspace.shared.open(url)
         } else if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Ada.claude) {
@@ -219,6 +347,7 @@ struct IslandView: View {
     @ObservedObject var model: Model
     private let spinner = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"]
     private let orange = Color(red: 0.85, green: 0.47, blue: 0.34)
+    private let geminiBlue = Color(red: 0.26, green: 0.52, blue: 0.96)
 
     var body: some View {
         VStack(spacing: 0) {
@@ -246,12 +375,19 @@ struct IslandView: View {
             line(s, highlight: s.id == model.announced && s.done != nil)
                 .frame(height: 32).contentShape(Rectangle()).onTapGesture { open(s) }
         case .count(let n):
+            let live = model.live
+            let hasClaude = live.contains { $0.source == .claude }
+            let hasAgy = live.contains { $0.source == .agy }
             HStack(spacing: 10) {
-                spinnerView
+                if hasClaude && hasAgy {
+                    HStack(spacing: 2) { spinnerView(.claude, width: 12); spinnerView(.agy, width: 12) }
+                } else {
+                    spinnerView(hasAgy ? .agy : .claude)
+                }
                 Text(T("\(n) sohbet çalışıyor", "\(n) chats running")).foregroundColor(.white).lineLimit(1)
                 Spacer(minLength: 8)
             }
-            .frame(height: 32).contentShape(Rectangle()).onTapGesture { open(nil) }
+            .frame(height: 32).contentShape(Rectangle()).onTapGesture { open(live.max { $0.updated < $1.updated }) }
         case .none: EmptyView()
         }
     }
@@ -280,7 +416,7 @@ struct IslandView: View {
             if s.done != nil {
                 Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
             } else {
-                spinnerView
+                spinnerView(s.source)
             }
             Text(s.name).foregroundColor(.white).lineLimit(1).truncationMode(.tail).layoutPriority(1)
             Text(s.label).foregroundColor(highlight ? .green : .white.opacity(0.55)).lineLimit(1).truncationMode(.tail)
@@ -290,10 +426,12 @@ struct IslandView: View {
         }
     }
 
-    private var spinnerView: some View {
+    private func spinnerView(_ source: Model.Source, width: CGFloat = 16) -> some View {
         TimelineView(.periodic(from: .now, by: 0.12)) { ctx in
             let t = (model.recording ? model.now : ctx.date).timeIntervalSinceReferenceDate
-            Text(spinner[Int(t / 0.12) % spinner.count]).foregroundColor(orange).frame(width: 16)
+            Text(spinner[Int(t / 0.12) % spinner.count])
+                .foregroundColor(source == .agy ? geminiBlue : orange)
+                .frame(width: width)
         }
     }
 
@@ -565,24 +703,25 @@ enum Chime {
 @MainActor enum Snapshot {
     static func write(_ path: String) {
         let t = Date()
-        func model(_ label: String, done: Bool, inset: CGFloat) -> Model {
+        func model(_ label: String, done: Bool, inset: CGFloat, source: Model.Source = .claude) -> Model {
             let m = Model()
-            m.sessions = ["a": .init(label: label, project: "Ada", start: t - 83, updated: t, done: done ? t : nil, id: "a")]
+            m.sessions = ["a": .init(label: label, project: "Ada", start: t - 83, updated: t, done: done ? t : nil, id: "a", source: source)]
             m.now = t; m.topInset = inset
             return m
         }
         let view = VStack(spacing: 24) {
             IslandView(model: model("Düzenliyor · main.swift", done: false, inset: 0)).frame(width: 340, height: 32)
+            IslandView(model: model("Çalıştırıyor · Build the app", done: false, inset: 0, source: .agy)).frame(width: 340, height: 32)
             IslandView(model: model("Bitti", done: true, inset: 0)).frame(width: 340, height: 32)
             IslandView(model: model("Çalıştırıyor · Build the app", done: false, inset: 32)).frame(width: 340, height: 64)
             IslandView(model: {
                 let m = model("Düzenliyor · main.swift", done: false, inset: 0)
                 m.sessions["a"]!.title = "Houra break screen ve session editing"
-                m.sessions["b"] = .init(label: "Bitti", project: "Sebo Mind Base", start: t - 400, updated: t - 60, done: t - 60,
-                                        id: "b", title: "Behavioral Lab tetik senkronizasyonu")
+                m.sessions["b"] = .init(label: "Web'de arıyor", project: "Sebo Mind Base", start: t - 120, updated: t, done: nil,
+                                        id: "b", title: "Gemini API ADA Entegrasyonu", source: .agy)
                 m.expanded = true
                 return m
-            }()).frame(width: 400, height: 32 + 5 + 26 + 6)
+            }()).frame(width: 400, height: 32 + 5 + 2 * 26 + 6)
             // Kapsül: tek sohbet, fareyle aşağı açılan ve ekranın altında yukarı açılan liste.
             ForEach([false, true], id: \.self) { up in
                 IslandView(model: {

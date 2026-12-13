@@ -5,8 +5,8 @@
 <h1 align="center">Ada</h1>
 
 <p align="center">
-  <b>A small black island at the top of your Mac's screen that shows what Claude Code is doing.</b><br>
-  Glance up to see the current step and how long the turn has been running. When Claude finishes, Ada chimes and your screen glows.
+  <b>A small black island at the top of your Mac's screen that shows what Claude Code and Gemini Antigravity are doing.</b><br>
+  Glance up to see the current step and how long the turn has been running. When a turn finishes, Ada chimes and your screen glows.
 </p>
 
 <p align="center">
@@ -15,13 +15,13 @@
 
 ---
 
-When Claude Code works on something long, you switch to another window, another display or another task. Then you keep coming back to check whether it is done. Ada saves you the trip:
+When Claude Code or Gemini Antigravity works on something long, you switch to another window, another display or another task. Then you keep coming back to check whether it is done. Ada saves you the trip:
 
 1. **See the current step from anywhere.** A black island sits at the top center of the screen, under the notch on a MacBook or over the menu bar on an external display. It shows the chat's name, the current step (*Reading*, *Editing · LoginView.swift*, *Running · Build the app*) and a timer for the turn.
 2. **Know the moment it is done.** When the turn ends, the island turns green, a soft two-note chime plays and, after a long turn, every display glows three times.
-3. **Keep track of several chats.** Hover over the island to see your other Claude chats. Click one to open it in the Claude app.
+3. **Keep track of several chats.** Hover over the island to see your other Claude and Gemini chats together. Click a row to jump back to it.
 
-Ada is driven by [Claude Code hooks](https://docs.claude.com/en/docs/claude-code/hooks), so it works the same with the Claude desktop app and the `claude` command in the terminal. It runs in the background, has no Dock icon and sends nothing anywhere.
+Ada is driven by [Claude Code hooks](https://docs.claude.com/en/docs/claude-code/hooks) and [Antigravity hooks](https://antigravity.google/docs/hooks), so it works across the Claude desktop app, the `claude` CLI, the Gemini desktop app and the `agy` CLI in one island. It runs in the background, has no Dock icon and sends nothing anywhere.
 
 *Ada* means *island* in Turkish. The labels follow your system language: Turkish on a Turkish Mac, English everywhere else.
 
@@ -38,9 +38,9 @@ Ada is driven by [Claude Code hooks](https://docs.claude.com/en/docs/claude-code
 
 ## What the island shows
 
-On the left, Claude's spinning asterisk, the chat's name as it appears in the Claude app and, in grey, the current step. On the right, the time since you sent your message.
+On the left, a spinning asterisk (orange for Claude Code, blue for Gemini Antigravity), the chat's name and, in grey, the current step. On the right, the time since the turn started.
 
-| Claude is… | The step reads |
+| The agent is… | The step reads |
 |---|---|
 | between tools, thinking | **Thinking** |
 | reading a file | **Reading** · file name |
@@ -49,10 +49,11 @@ On the left, Claude's spinning asterisk, the chat's name as it appears in the Cl
 | searching the code | **Searching** |
 | fetching a page or searching the web | **Browsing the web** |
 | running a subagent | **Running an agent** · its task |
+| generating an image | **Generating image** |
 | asking you a question | **Asking you** |
 | waiting for you to approve a tool | **Waiting for your approval** |
 
-The island always stays a single line. If several chats are working at once, it just says how many (*2 chats running*); hover over it to see each of them. When nothing is running, it shows the chat that finished last.
+The island always stays a single line. If several chats are working at once, it just says how many (*2 chats running*); when both Claude and Gemini chats are active at the same time, the orange and blue asterisks spin side by side. Hover over the island to see each of them. When nothing is running, it shows the chat that finished last.
 
 ## When Claude finishes
 
@@ -74,7 +75,7 @@ When no other chat is working, the island stays on **Done** with the length of t
 
 Move the mouse onto the island and it slides open: first every chat that is still working, in the order their turns started, then the chats that finished in the last 12 hours, newest first. Each row shows the chat's name as it appears in the Claude app, what it is doing and its timer. Move the mouse away and the island closes again.
 
-**Click a row** and that chat opens in the Claude desktop app. Working chats can be clicked the same way. Chats started from the terminal have no window in the app, so clicking them just brings Claude to the front.
+**Click a row** and that chat opens in the Claude desktop app. Working chats can be clicked the same way. Chats started from the terminal have no window in the app, so clicking them just brings Claude to the front; clicking a Gemini Antigravity row brings the Gemini desktop app to the front.
 
 ## External displays and the notch
 
@@ -101,7 +102,7 @@ Ada remembers the position and whether it is hidden. If the display the capsule 
 
 ## Installation
 
-Requirements: macOS 14 or later on Apple Silicon, the Xcode Command Line Tools and [Claude Code](https://docs.claude.com/en/docs/claude-code/overview). There is no Xcode project and no third-party dependency.
+Requirements: macOS 14 or later on Apple Silicon, the Xcode Command Line Tools and [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) and/or [Gemini Antigravity](https://antigravity.google/docs). There is no Xcode project and no third-party dependency.
 
 ### 1. Build and install the app
 
@@ -137,18 +138,41 @@ Add Ada to the `hooks` section of `~/.claude/settings.json`. Every event runs th
 
 If you already have hooks for some of these events, add Ada's entry next to them in the same list. Running sessions pick up the change on their next step.
 
+### 3. Connect it to Gemini Antigravity
+
+Add an `ada` entry to `~/.gemini/config/hooks.json` (global across all workspaces, or `.agents/hooks.json` for a single project):
+
+```json
+{
+  "ada": {
+    "PreInvocation": [
+      { "type": "command", "command": "/Applications/Ada.app/Contents/MacOS/Ada agy PreInvocation", "timeout": 5 }
+    ],
+    "PreToolUse": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "/Applications/Ada.app/Contents/MacOS/Ada agy PreToolUse", "timeout": 5 }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "/Applications/Ada.app/Contents/MacOS/Ada agy PostToolUse", "timeout": 5 }] }
+    ],
+    "Stop": [
+      { "type": "command", "command": "/Applications/Ada.app/Contents/MacOS/Ada agy Stop", "timeout": 5 }
+    ]
+  }
+}
+```
+
 You do not need to start Ada yourself or add it to your login items: if it is not running, the first hook starts it.
 
 ## How it works
 
-- **One binary, two roles.** Claude Code runs `Ada hook` for every event and passes the event as JSON. That short-lived process turns it into a label (for example *Editing · main.swift*), sends it to the running island and exits. Without arguments, the same binary is the island itself.
-- **Chat names and links.** For chats in the Claude desktop app, Ada reads the chat's title and id from the app's session records in `~/Library/Application Support/Claude/claude-code-sessions`, and opens a chat through the app's `claude://code/continue?session=…` link. Both are internal details of the Claude app, not a documented API, so a future app update may change them. If that happens, rows fall back to the folder name and clicking just brings Claude to the front.
-- **Interrupted turns.** If you stop a turn with Esc, Claude Code sends no *Stop* event. After 10 minutes without any event, the island goes back to the last finished chat.
+- **One binary, two roles.** Claude Code runs `Ada hook` and Gemini Antigravity runs `Ada agy <Event>` for every lifecycle event, passing the event as JSON on stdin. That short-lived process turns it into a label (for example *Editing · main.swift*), sends it to the running island, prints the hook response JSON when required (`{"decision":"allow"}` for Antigravity `PreToolUse`, `{}` for other events) and exits. Without arguments, the same binary is the island itself.
+- **Chat names and links.** For chats in the Claude desktop app, Ada reads the chat's title and id from `~/Library/Application Support/Claude/claude-code-sessions` and opens a chat through `claude://code/continue?session=…`. For Gemini Antigravity chats, Ada reads the conversation title read-only from `~/.gemini/antigravity*/conversation_summaries.db` (SQLite) and clicking brings `Gemini.app` to the front. If a title is unavailable, rows fall back to the workspace folder name.
+- **Interrupted turns.** If you stop a Claude Code turn with Esc, it sends no *Stop* event, so after 10 minutes without any event the island returns to the last finished chat. In Antigravity, `USER_CANCELED` stops the row silently as *Stopped* without playing the chime or screen pulse.
 - **Privacy.** Everything stays on your Mac. Ada keeps the chats in memory only; the only things it saves are the capsule's position and whether the island is hidden, in its own preferences.
 
 ## Building and contributing
 
-The app is plain Swift (AppKit + SwiftUI) in `Sources/`:
+The app is plain Swift (AppKit + SwiftUI + SQLite3) in `Sources/`:
 
 | File | What it does |
 |---|---|
@@ -157,9 +181,9 @@ The app is plain Swift (AppKit + SwiftUI) in `Sources/`:
 
 | Command | What it does |
 |---|---|
-| `Ada selftest` | Checks the hook labels |
+| `Ada selftest` | Checks the Claude Code and Antigravity hook labels |
 | `Ada snapshot <file.png>` | Draws the island's states into one image |
-| `Ada title <session-id>` | Prints the Claude app's title and id for a Claude Code session |
+| `Ada title <session-id>` | Prints the desktop app's title and id for a Claude Code or Antigravity session |
 
 The GIFs and images in this README are produced by the app itself: `./scripts/make_media.sh` builds the app, draws each scenario frame by frame on a mock desktop and turns the frames into GIFs with [ffmpeg](https://ffmpeg.org). No screen recording is involved.
 
