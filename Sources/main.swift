@@ -571,6 +571,9 @@ enum Desktop {
     /// Masaüstü sohbetini açar; AGY ve terminal oturumlarında ilgili uygulamayı öne getirir.
     static func open(_ s: Model.Session?) {
         if s?.source == .agy {
+            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: Ada.gemini).first {
+                running.activate()
+            }
             if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Ada.gemini) {
                 NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration())
             }
@@ -578,8 +581,13 @@ enum Desktop {
         }
         if let id = s?.localID, let url = URL(string: "claude://code/continue?session=\(id)") {
             NSWorkspace.shared.open(url)
-        } else if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Ada.claude) {
-            NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: Ada.claude).first {
+                running.activate()
+            }
+            if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Ada.claude) {
+                NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration())
+            }
         }
     }
 }
@@ -681,8 +689,13 @@ struct IslandView: View {
     /// Sürüklemenin sonundaki bırakış sohbeti açmasın; tıklanan sohbeti seçili olarak işaretler.
     private func open(_ s: Model.Session?) {
         guard !model.dragging, Date().timeIntervalSince(model.draggedAt) > 0.3 else { return }
-        if let s { model.selectedID = s.id }
-        Desktop.open(s)
+        if let s {
+            model.selectedID = s.id
+            if s.localID == nil { model.fill(s.id) }
+            Desktop.open(model.sessions[s.id] ?? s)
+        } else {
+            Desktop.open(nil)
+        }
     }
 
     /// Bir oturumun satırı: yıldız ya da onay, sohbetin adı, gri olarak o anki iş, süre (biten satırda fare üstündeyken ×).
@@ -695,44 +708,37 @@ struct IslandView: View {
         let titleColor: Color = (!inList || hovered || selected) ? .white : .white.opacity(0.84)
         let labelColor: Color = highlight ? .green : .white.opacity(showHoverBg ? 0.78 : 0.52)
 
-        return HStack(spacing: 8) {
-            HStack(spacing: 10) {
-                if s.done != nil {
-                    Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-                } else {
-                    spinnerView(s.source)
-                }
-                Text(s.name).foregroundColor(titleColor).lineLimit(1).truncationMode(.tail).layoutPriority(1)
-                Text(s.label).foregroundColor(labelColor).lineLimit(1).truncationMode(.tail)
-                    .fixedSize(horizontal: s.done != nil, vertical: false)   // "Bitti" kesilmesin; uzun ad kısalır
-                Spacer(minLength: 8)
+        return HStack(spacing: 10) {
+            if s.done != nil {
+                Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+            } else {
+                spinnerView(s.source)
             }
-            .contentShape(Rectangle())
-            .onTapGesture { open(s) }
-
+            Text(s.name).foregroundColor(titleColor).lineLimit(1).truncationMode(.tail).layoutPriority(1)
+            Text(s.label).foregroundColor(labelColor).lineLimit(1).truncationMode(.tail)
+                .fixedSize(horizontal: s.done != nil, vertical: false)   // "Bitti" kesilmesin; uzun ad kısalır
+            Spacer(minLength: 8)
             if s.done != nil && hovered {
-                Button {
-                    model.dismiss(s.id)
-                    model.onDismiss?()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(.white.opacity(0.70))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .layoutPriority(2)
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.white.opacity(0.70))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(TapGesture().onEnded {
+                        model.dismiss(s.id)
+                        model.onDismiss?()
+                    })
+                    .layoutPriority(2)
             } else {
                 Text(elapsed(s)).foregroundColor(.white.opacity(showHoverBg ? 0.80 : 0.52)).monospacedDigit().lineLimit(1).fixedSize()
                     .layoutPriority(2)
-                    .contentShape(Rectangle())
-                    .onTapGesture { open(s) }
             }
         }
         .padding(.horizontal, 8)
-        .frame(maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(RoundedRectangle(cornerRadius: 6).fill(bg).padding(.vertical, 1.5))
+        .contentShape(Rectangle())
+        .onTapGesture { open(s) }
         .animation(.easeOut(duration: 0.10), value: showHoverBg)
     }
 
