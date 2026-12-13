@@ -75,7 +75,7 @@ When no other chat is working, the island stays on **Done** with the length of t
 
 Move the mouse onto the island and it slides open: first every chat that is still working, in the order their turns started, then the chats that finished in the last 12 hours, newest first. Each row shows the chat's name as it appears in the Claude app, what it is doing and its timer. Move the mouse away and the island closes again.
 
-**Click a row** and that chat opens in the Claude desktop app. Working chats can be clicked the same way. Chats started from the terminal have no window in the app, so clicking them just brings Claude to the front; clicking a Gemini Antigravity row brings the Gemini desktop app to the front.
+**Click a row** and that chat opens directly in the Claude desktop app or Gemini desktop app. Working chats can be clicked the same way. Chats started from the terminal have no window in the app, so clicking them just brings the app to the front. (For Gemini Antigravity, macOS will ask for Accessibility permission once so Ada can select the matching chat in Gemini's sidebar.)
 
 **Dismiss finished chats.** Hover over any finished row (either on the single-line island or inside the hover list) and the timer turns into a small `×` button. Click `×` or right-click the row to remove that chat from the island immediately.
 

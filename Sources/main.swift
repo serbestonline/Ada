@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import SQLite3
 import SwiftUI
 
@@ -568,14 +569,51 @@ enum Desktop {
         return nil
     }
 
-    /// Masaüstü sohbetini açar; AGY ve terminal oturumlarında ilgili uygulamayı öne getirir.
+    private static var axPrompted = false
+
+    /// Gemini masaüstü uygulamasının kenar çubuğundaki sohbet bağlantısını Accessibility (AXLink) üzerinden tıklar.
+    private static func selectGeminiChat(title: String, pid: pid_t) {
+        if !AXIsProcessTrusted() {
+            if !axPrompted {
+                axPrompted = true
+                let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(opts)
+            }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let axApp = AXUIElementCreateApplication(pid)
+            func findLink(_ el: AXUIElement, _ depth: Int) -> AXUIElement? {
+                if depth > 12 { return nil }
+                var roleRef: AnyObject?; AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef)
+                if (roleRef as? String) == "AXLink" {
+                    var titleRef: AnyObject?; AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &titleRef)
+                    var descRef: AnyObject?; AXUIElementCopyAttributeValue(el, kAXDescriptionAttribute as CFString, &descRef)
+                    if (titleRef as? String) == title || (descRef as? String) == title { return el }
+                }
+                var childrenRef: AnyObject?
+                if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement] {
+                    for c in children { if let hit = findLink(c, depth + 1) { return hit } }
+                }
+                return nil
+            }
+            if let link = findLink(axApp, 0) {
+                AXUIElementPerformAction(link, kAXPressAction as CFString)
+            }
+        }
+    }
+
+    /// Masaüstü sohbetini açar; AGY'de Gemini'yi öne getirip ilgili sohbete geçer.
     static func open(_ s: Model.Session?) {
         if s?.source == .agy {
-            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: Ada.gemini).first {
-                running.activate()
-            }
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: Ada.gemini).first
+            running?.activate()
             if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Ada.gemini) {
                 NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration())
+            }
+            if let title = s?.title, !title.isEmpty, let pid = running?.processIdentifier {
+                selectGeminiChat(title: title, pid: pid)
             }
             return
         }
@@ -691,7 +729,7 @@ struct IslandView: View {
         guard !model.dragging, Date().timeIntervalSince(model.draggedAt) > 0.3 else { return }
         if let s {
             model.selectedID = s.id
-            if s.localID == nil { model.fill(s.id) }
+            if s.source == .agy || s.localID == nil || s.title == nil { model.fill(s.id) }
             Desktop.open(model.sessions[s.id] ?? s)
         } else {
             Desktop.open(nil)

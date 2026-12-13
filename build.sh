@@ -29,7 +29,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
-codesign --force -s - "$APP"
+SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/{print $2; exit}')"
+codesign --force -s "${SIGN_ID:--}" "$APP"
 
 if [[ "${1:-}" == "--install" ]]; then
     pkill -x Ada && sleep 1 || true             # kapanmadan açılırsa macOS -600 hatası verir
