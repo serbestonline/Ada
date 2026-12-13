@@ -61,11 +61,11 @@ The island always stays a single line. If several chats are working at once, it 
   <img src="assets/done.gif" width="900" alt="The island turns into Done and the screen glows three times">
 </p>
 
-When a turn ends, the island shows the name of the chat that just finished with a green check and **Done**, even if other chats are still working. It stays for 4 seconds, so you can see at a glance which one is done, then goes back to the running count. It also plays a short two-note chime that is generated in code, so there is no sound file.
+When a turn ends, the island shows the name of the chat that just finished with a green check and **Done**, even if other chats are still working. Right underneath, a preview band opens and streams the first sentence of the reply word by word, pauses for a few seconds so you can read it, and then folds back into a single line. It also plays a short two-note chime that is generated in code, so there is no sound file.
 
 If the turn took longer than 20 seconds, every connected display also glows white three times. It is the same pulse the [Houra](https://github.com/serbestonline/Houra) focus timer uses when a break is due. Quick answers only chime, so a short back-and-forth does not flash your screen.
 
-When no other chat is working, the island stays on **Done** with the length of the last turn until Claude starts working again.
+When no other chat is working, the island stays on **Done** with the length of the last turn until a new turn starts or you dismiss it.
 
 ## Hover and click
 
@@ -76,6 +76,8 @@ When no other chat is working, the island stays on **Done** with the length of t
 Move the mouse onto the island and it slides open: first every chat that is still working, in the order their turns started, then the chats that finished in the last 12 hours, newest first. Each row shows the chat's name as it appears in the Claude app, what it is doing and its timer. Move the mouse away and the island closes again.
 
 **Click a row** and that chat opens in the Claude desktop app. Working chats can be clicked the same way. Chats started from the terminal have no window in the app, so clicking them just brings Claude to the front; clicking a Gemini Antigravity row brings the Gemini desktop app to the front.
+
+**Dismiss finished chats.** Hover over any finished row (either on the single-line island or inside the hover list) and the timer turns into a small `×` button. Click `×` or right-click the row to remove that chat from the island immediately.
 
 ## External displays and the notch
 

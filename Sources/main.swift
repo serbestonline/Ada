@@ -52,10 +52,13 @@ enum Hook {
               let session = j["session_id"] as? String else { return }
         ensureRunning()
         let project = URL(fileURLWithPath: j["cwd"] as? String ?? "").lastPathComponent
+        var info: [String: Any] = ["event": event, "session": session, "label": label(event, j), "project": project, "source": "claude"]
+        if event == "Stop", let path = j["transcript_path"] as? String,
+           let raw = lastClaudeReply(at: path), let preview = firstSentence(from: raw) {
+            info["preview"] = preview
+        }
         DistributedNotificationCenter.default().postNotificationName(
-            Ada.event, object: nil,
-            userInfo: ["event": event, "session": session, "label": label(event, j), "project": project, "source": "claude"],
-            deliverImmediately: true)
+            Ada.event, object: nil, userInfo: info, deliverImmediately: true)
     }
 
     static func runAgy(_ event: String) {
@@ -77,10 +80,116 @@ enum Hook {
         } else {
             mappedEvent = event
         }
+        var info: [String: Any] = ["event": mappedEvent, "session": session, "label": agyLabel(event, j), "project": project, "source": "agy"]
+        if mappedEvent == "Stop", let path = j["transcriptPath"] as? String,
+           let raw = lastAgyReply(at: path), let preview = firstSentence(from: raw) {
+            info["preview"] = preview
+        }
         DistributedNotificationCenter.default().postNotificationName(
-            Ada.event, object: nil,
-            userInfo: ["event": mappedEvent, "session": session, "label": agyLabel(event, j), "project": project, "source": "agy"],
-            deliverImmediately: true)
+            Ada.event, object: nil, userInfo: info, deliverImmediately: true)
+    }
+
+    /// Büyük transkript dosyalarının yalnız son 64 KB'lık kısmını satır satır okur.
+    private static func tailLines(at path: String, maxBytes: UInt64 = 65_536) -> [String] {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return [] }
+        defer { try? fh.close() }
+        let end = fh.seekToEndOfFile()
+        let offset = end > maxBytes ? end - maxBytes : 0
+        fh.seek(toFileOffset: offset)
+        guard let s = String(data: fh.readDataToEndOfFile(), encoding: .utf8) else { return [] }
+        var lines = s.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        if offset > 0 && !lines.isEmpty { lines.removeFirst() }    // ortadan kesilmiş ilk satırı at
+        return lines
+    }
+
+    static func lastClaudeReply(at path: String) -> String? {
+        for line in tailLines(at: path).reversed() {
+            guard let d = line.data(using: .utf8),
+                  let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                  (j["type"] as? String) == "assistant",
+                  let msg = j["message"] as? [String: Any],
+                  let blocks = msg["content"] as? [[String: Any]] else { continue }
+            let text = blocks.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }
+                .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { return text }
+        }
+        return nil
+    }
+
+    static func lastAgyReply(at path: String) -> String? {
+        for line in tailLines(at: path).reversed() {
+            guard let d = line.data(using: .utf8),
+                  let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                  (j["type"] as? String) == "PLANNER_RESPONSE",
+                  let text = (j["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { continue }
+            return text
+        }
+        return nil
+    }
+
+    /// Yanıtın markdown işaretlerinden arındırılmış ilk cümlesini döndürür (en fazla ~115 karakter).
+    static func firstSentence(from raw: String) -> String? {
+        // İlk anlamlı paragrafı al; kod bloklarını atla.
+        var inFence = false
+        var para: [String] = []
+        for rawLine in raw.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("```") { inFence.toggle(); continue }
+            if inFence { continue }
+            if line.isEmpty {
+                if !para.isEmpty { break }
+                continue
+            }
+            if !para.isEmpty && (line.hasPrefix("#") || line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix(">")) {
+                break
+            }
+            para.append(line)
+        }
+        var s = para.joined(separator: " ")
+        guard !s.isEmpty else { return nil }
+        func sub(_ pattern: String, _ template: String) {
+            s = s.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
+        }
+        sub(#"^#{1,6}\s+"#, "")                                   // başlık #
+        sub(#"^[-*•>]\s+"#, "")                                   // madde veya alıntı öneki
+        sub(#"\[([^\]]+)\]\([^\)]+\)"#, "$1")                     // [metin](url) -> metin
+        sub(#"\[\[[^\]|]+\|([^\]]+)\]\]"#, "$1")                  // [[Hedef|Görünen]] -> Görünen
+        sub(#"\[\[([^\]]+)\]\]"#, "$1")                           // [[Hedef]] -> Hedef
+        sub(#"https?://\S+|file://\S+"#, "")                      // çıplak bağlantılar
+        sub(#"(\*\*|__|~~|`)"#, "")                               // kalın, üstü çizili, ters tırnak
+        sub(#"\s+"#, " ")
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+
+        // İlk cümleyi ayır: sayı ondalığı (1.5) veya dosya adı (main.swift) bölünmesin.
+        let chars = Array(s)
+        var endIdx: Int? = nil
+        for i in 0..<chars.count {
+            let c = chars[i]
+            guard c == "." || c == "!" || c == "?" else { continue }
+            let atEnd = (i == chars.count - 1)
+            let nextIsSpace = !atEnd && chars[i + 1] == " "
+            guard atEnd || nextIsSpace else { continue }
+            if c == "." {
+                if i > 0 && chars[i - 1].isNumber { continue }    // 1. veya 2.3 gibi sayılar
+                if i > 0 && chars[i - 1] == "." { continue }      // ... üç nokta
+                if !atEnd && i + 2 < chars.count && chars[i + 2].isLowercase { continue }
+            }
+            endIdx = i
+            break
+        }
+        if let end = endIdx { s = String(chars[0...end]) }
+        let limit = 115
+        if s.count > limit {
+            let cut = String(s.prefix(limit))
+            if let sp = cut.lastIndex(of: " ") {
+                s = String(cut[..<sp]).trimmingCharacters(in: CharacterSet(charactersIn: " ,;:-")) + "…"
+            } else {
+                s = cut + "…"
+            }
+        }
+        return s.isEmpty ? nil : s
     }
 
     static func label(_ event: String, _ j: [String: Any]) -> String {
@@ -167,6 +276,11 @@ enum Hook {
         precondition(agyPre("unknown_tool", [:]) == "Çalışıyor")
         precondition(agyLabel("PreInvocation", [:]) == "Düşünüyor")
         precondition(agyLabel("PostToolUse", [:]) == "Düşünüyor")
+
+        precondition(firstSentence(from: "Serbest, [main.swift](file:///a/main.swift) güncellendi. İkinci cümle.") == "Serbest, main.swift güncellendi.")
+        precondition(firstSentence(from: "**Hepsini** [[Yapı Kredi Hesabı|hesaba]] işledim!\n\n- Madde 1") == "Hepsini hesaba işledim!")
+        precondition(firstSentence(from: "Sürüm 1.5 yayında. Ayrıntılar aşağıda.") == "Sürüm 1.5 yayında.")
+        precondition(firstSentence(from: "```\ncode\n```\nTamamlandı?") == "Tamamlandı?")
         print("selftest ok")
     }
 }
@@ -183,6 +297,10 @@ final class Model: ObservableObject {
         var name: String { title ?? (project.isEmpty ? (source == .agy ? "Gemini" : "Claude") : project) }
     }
 
+    static let previewDelay: TimeInterval = 0.22         // "Bitti" görünsün, hemen ardından kelimeler aksın
+    static let previewWordInterval: TimeInterval = 0.08  // ~12,5 kelime/sn
+    static let previewHold: TimeInterval = 4.5           // cümle tamamlandıktan sonra ekranda kalma süresi
+
     @Published var sessions: [String: Session] = [:]
     @Published var now = Date()
     @Published var topInset: CGFloat = 0
@@ -190,14 +308,60 @@ final class Model: ObservableObject {
     @Published var floating = false                  // tepeden koparılmış kapsül: üstü düz, altı az yuvarlak
     @Published var upward = false                    // kapsül ekranın altındaysa liste yukarı açılır
     @Published var snapping = false                  // sürüklenen kapsül tepedeki yapışma alanında
+    @Published var hoveredID: String? = nil          // farenin üstünde durduğu satır (bitenlerde × gösterilir)
     var dragging = false, draggedAt = Date.distantPast
     var onDrag: ((Bool) -> Void)?                    // true: sürükleniyor, false: bırakıldı
+    var onDismiss: (() -> Void)?                     // satır kapatılınca pencereyi tazele
     var recording = false                           // README kaydı: yıldız gerçek saatle değil, kaydın saatiyle döner
 
     var announced: String?                           // az önce biten oturum
     var announcedAt = Date.distantPast
 
+    var previewID: String?                           // bitiş sonrası ilk cümle önizlemesi gösterilen oturum
+    var previewWords: [String] = []
+    var previewFull = ""
+    var previewAt = Date.distantPast
+
     enum Headline { case session(Session), count(Int), none }
+
+    /// Önizleme toplam süresi: kısa bekleme + kelime akışı + okuma beklemesi.
+    var previewDuration: TimeInterval {
+        previewWords.isEmpty ? 0 : Self.previewDelay + Double(previewWords.count) * Self.previewWordInterval + Self.previewHold
+    }
+
+    /// Biten sohbetin üst satırda kalma süresi: önizleme varsa önizleme bitene dek sürer.
+    var announceDuration: TimeInterval {
+        previewID == announced && !previewWords.isEmpty ? max(Ada.announceFor, previewDuration) : Ada.announceFor
+    }
+
+    /// Üst satırın altında ilk cümle önizleme bandı açık mı?
+    var showingPreview: Bool {
+        if expanded && !extra.isEmpty { return false }
+        guard let pid = previewID, !previewWords.isEmpty,
+              now.timeIntervalSince(previewAt) < previewDuration,
+              case .session(let s) = headline, s.id == pid, s.done != nil else { return false }
+        return true
+    }
+
+    /// Önizleme bandının o andaki kelime kelime açılmış metni.
+    func previewText(at date: Date) -> String {
+        let dt = date.timeIntervalSince(previewAt) - Self.previewDelay
+        guard dt >= 0, !previewWords.isEmpty else { return "" }
+        let count = min(previewWords.count, Int(dt / Self.previewWordInterval) + 1)
+        return previewWords.prefix(count).joined(separator: " ")
+    }
+
+    /// Tam cümleye göre önizleme bandının sabit yüksekliği (kelime aktıkça pencere zıplamasın).
+    var previewHeight: CGFloat {
+        guard showingPreview else { return 0 }
+        let font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        let rect = (previewFull as NSString).boundingRect(
+            with: NSSize(width: 364, height: 100),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font])
+        let lines = min(2, max(1, Int(ceil(rect.height / 16.0))))
+        return 5 + CGFloat(lines) * 17 + 10
+    }
 
     /// Çalışan oturumlar, turlarının başladığı sırayla.
     var live: [Session] {
@@ -205,9 +369,9 @@ final class Model: ObservableObject {
     }
 
     /// Adanın tek satırı: az önce biten oturum; tek oturum çalışıyorsa o; birden fazlaysa yalnız sayısı;
-    /// hiçbiri çalışmıyorsa en son biten, Claude yeniden başlayana kadar "Bitti" olarak kalır.
+    /// hiçbiri çalışmıyorsa en son biten, yeniden başlayana kadar "Bitti" olarak kalır.
     var headline: Headline {
-        if let id = announced, now.timeIntervalSince(announcedAt) < Ada.announceFor, let s = sessions[id], s.done != nil { return .session(s) }
+        if let id = announced, now.timeIntervalSince(announcedAt) < announceDuration, let s = sessions[id], s.done != nil { return .session(s) }
         let running = live
         if running.count == 1 { return .session(running[0]) }
         if running.count > 1 { return .count(running.count) }
@@ -223,6 +387,42 @@ final class Model: ObservableObject {
         return live.filter { $0.id != shownID } + done.sorted { $0.done! > $1.done! }.prefix(5)
     }
 
+    func dismiss(_ id: String) {
+        sessions[id] = nil
+        if announced == id { announced = nil; announcedAt = .distantPast }
+        if previewID == id { previewID = nil; previewWords = []; previewFull = ""; previewAt = .distantPast }
+        if hoveredID == id { hoveredID = nil }
+        now = Date()
+    }
+
+    /// Panelin üst kenarından aşağı y pikseldeki oturumu döndürür (aktif olmayan pencerede fare ve sağ tık için).
+    func sessionAt(yFromTop y: CGFloat, height: CGFloat) -> Session? {
+        let items = expanded ? extra : []
+        if !upward {
+            if y >= topInset && y < topInset + 32 {
+                if case .session(let s) = headline { return s }
+                return nil
+            }
+            if !items.isEmpty {
+                let listTop = topInset + 37
+                let idx = Int((y - listTop) / 26)
+                if y >= listTop && idx >= 0 && idx < items.count { return items[idx] }
+            }
+            return nil
+        } else {
+            if y >= height - 32 && y <= height {
+                if case .session(let s) = headline { return s }
+                return nil
+            }
+            if !items.isEmpty {
+                let listTop = height - 37 - CGFloat(items.count) * 26
+                let idx = Int((y - listTop) / 26)
+                if y >= listTop && idx >= 0 && idx < items.count { return items[idx] }
+            }
+            return nil
+        }
+    }
+
     func handle(_ info: [AnyHashable: Any]) {
         guard let event = info["event"] as? String, let id = info["session"] as? String else { return }
         let label = info["label"] as? String ?? "", project = info["project"] as? String ?? ""
@@ -234,6 +434,14 @@ final class Model: ObservableObject {
             s.done = t; s.updated = t; s.label = T("Bitti", "Done")
             sessions[id] = s
             announced = id; announcedAt = t
+            if let text = (info["preview"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                previewID = id
+                previewFull = text
+                previewWords = text.split(separator: " ").map(String.init)
+                previewAt = t
+            } else {
+                previewID = nil; previewWords = []; previewFull = ""; previewAt = .distantPast
+            }
             fill(id)                                 // sohbetin adı ilk turdan sonra konur
             Chime.play()
             if t.timeIntervalSince(s.start) >= Ada.flashAfter { ScreenPulse.flash() }
@@ -241,10 +449,12 @@ final class Model: ObservableObject {
             guard var s = sessions[id], s.done == nil else { return }
             s.done = t; s.updated = t; s.label = T("Durduruldu", "Stopped")
             sessions[id] = s
+            if previewID == id { previewID = nil; previewWords = []; previewFull = ""; previewAt = .distantPast }
             fill(id)
         case "SessionEnd":
-            sessions[id] = nil
+            dismiss(id)
         default:
+            if previewID == id { previewID = nil; previewWords = []; previewFull = ""; previewAt = .distantPast }
             if event == "UserPromptSubmit" || sessions[id]?.done != nil || sessions[id] == nil {
                 let old = sessions[id]
                 sessions[id] = Session(label: label, project: project, start: t, updated: t, done: nil,
@@ -260,7 +470,13 @@ final class Model: ObservableObject {
 
     func islandSize(notch: CGFloat, inset: CGFloat) -> CGSize {
         let more = expanded ? CGFloat(extra.count) : 0
-        return CGSize(width: max(more > 0 ? 400 : 340, notch + 60), height: inset + 32 + (more > 0 ? 5 + more * 26 + 6 : 0))
+        if more > 0 {
+            return CGSize(width: max(400, notch + 60), height: inset + 32 + 5 + more * 26 + 6)
+        }
+        if showingPreview {
+            return CGSize(width: max(400, notch + 60), height: inset + 32 + previewHeight)
+        }
+        return CGSize(width: max(340, notch + 60), height: inset + 32)
     }
 
     func fill(_ id: String) {
@@ -351,7 +567,11 @@ struct IslandView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if model.upward { Spacer(minLength: 0); list; headline } else { headline; list; Spacer(minLength: 0) }
+            if model.upward {
+                Spacer(minLength: 0); secondary; headline
+            } else {
+                headline; secondary; Spacer(minLength: 0)
+            }
         }
         .font(.system(size: 13, weight: .semibold))
         .padding(.horizontal, 18)
@@ -373,7 +593,7 @@ struct IslandView: View {
         switch model.headline {
         case .session(let s):
             line(s, highlight: s.id == model.announced && s.done != nil)
-                .frame(height: 32).contentShape(Rectangle()).onTapGesture { open(s) }
+                .frame(height: 32)
         case .count(let n):
             let live = model.live
             let hasClaude = live.contains { $0.source == .claude }
@@ -392,16 +612,40 @@ struct IslandView: View {
         }
     }
 
-    @ViewBuilder private var list: some View {
+    @ViewBuilder private var secondary: some View {
         let extra = model.expanded ? model.extra : []
         if !extra.isEmpty {
             let divider = Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
             if !model.upward { divider.padding(.bottom, 4) }
             ForEach(Array(extra.enumerated()), id: \.offset) { _, s in
-                line(s).frame(height: 26).contentShape(Rectangle()).onTapGesture { open(s) }
+                line(s).frame(height: 26)
             }
             if model.upward { divider.padding(.top, 4) }
+        } else if model.showingPreview, case .session(let s) = model.headline {
+            previewBand(for: s)
         }
+    }
+
+    /// Bitiş sonrası cevabın ilk cümlesi: ayrı bir alt (veya kapsül alttaysa üst) satırda kelime kelime hızlıca akar.
+    private func previewBand(for s: Model.Session) -> some View {
+        let divider = Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
+        return VStack(alignment: .leading, spacing: 0) {
+            if !model.upward { divider.padding(.bottom, 5) }
+            TimelineView(.periodic(from: .now, by: 0.04)) { ctx in
+                let text = model.previewText(at: model.recording ? model.now : ctx.date)
+                Text(text.isEmpty ? " " : text)
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundColor(.white.opacity(0.80))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.bottom, model.upward ? 5 : 8)
+            .padding(.top, model.upward ? 6 : 0)
+            if model.upward { divider.padding(.bottom, 4) }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { open(s) }
     }
 
     /// Sürüklemenin sonundaki bırakış sohbeti açmasın.
@@ -410,19 +654,42 @@ struct IslandView: View {
         Desktop.open(s)
     }
 
-    /// Bir oturumun satırı: yıldız ya da onay, sohbetin adı, gri olarak o anki iş, süre. Duyuruda "Bitti" yeşil yazılır.
+    /// Bir oturumun satırı: yıldız ya da onay, sohbetin adı, gri olarak o anki iş, süre (biten satırda fare üstündeyken ×).
     private func line(_ s: Model.Session, highlight: Bool = false) -> some View {
-        HStack(spacing: 10) {
-            if s.done != nil {
-                Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-            } else {
-                spinnerView(s.source)
+        HStack(spacing: 8) {
+            HStack(spacing: 10) {
+                if s.done != nil {
+                    Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+                } else {
+                    spinnerView(s.source)
+                }
+                Text(s.name).foregroundColor(.white).lineLimit(1).truncationMode(.tail).layoutPriority(1)
+                Text(s.label).foregroundColor(highlight ? .green : .white.opacity(0.55)).lineLimit(1).truncationMode(.tail)
+                    .fixedSize(horizontal: s.done != nil, vertical: false)   // "Bitti" kesilmesin; uzun ad kısalır
+                Spacer(minLength: 8)
             }
-            Text(s.name).foregroundColor(.white).lineLimit(1).truncationMode(.tail).layoutPriority(1)
-            Text(s.label).foregroundColor(highlight ? .green : .white.opacity(0.55)).lineLimit(1).truncationMode(.tail)
-                .fixedSize(horizontal: s.done != nil, vertical: false)   // "Bitti" kesilmesin; uzun ad kısalır
-            Spacer(minLength: 8)
-            Text(elapsed(s)).foregroundColor(.white.opacity(0.55)).monospacedDigit().lineLimit(1).fixedSize().layoutPriority(2)
+            .contentShape(Rectangle())
+            .onTapGesture { open(s) }
+
+            if s.done != nil && model.hoveredID == s.id {
+                Button {
+                    model.dismiss(s.id)
+                    model.onDismiss?()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(.white.opacity(0.65))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .layoutPriority(2)
+            } else {
+                Text(elapsed(s)).foregroundColor(.white.opacity(0.55)).monospacedDigit().lineLimit(1).fixedSize()
+                    .layoutPriority(2)
+                    .contentShape(Rectangle())
+                    .onTapGesture { open(s) }
+            }
         }
     }
 
@@ -443,9 +710,17 @@ struct IslandView: View {
 
 // MARK: - Pencere
 
-/// Ada hiç öne gelmediği için ilk tıklama da satıra ulaşsın.
+/// Ada hiç öne gelmediği için ilk tıklama ve sağ tık da satıra ulaşsın.
 final class FirstClickHost<V: View>: NSHostingView<V> {
+    var onRightClick: ((NSPoint) -> Void)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func rightMouseDown(with event: NSEvent) {
+        if let onRightClick {
+            onRightClick(event.locationInWindow)
+        } else {
+            super.rightMouseDown(with: event)
+        }
+    }
 }
 
 /// Sürüklerken tepede beliren kesik çizgili yapışma alanı; kapsül içine girince belirginleşir.
@@ -488,9 +763,19 @@ final class Island: NSObject, NSMenuDelegate {
         }
         guide.ignoresMouseEvents = true
         guide.contentView = NSHostingView(rootView: GuideView(model: model))
-        panel.contentView = FirstClickHost(rootView: IslandView(model: model))
+        let host = FirstClickHost(rootView: IslandView(model: model))
+        host.onRightClick = { [weak self] pt in
+            guard let self else { return }
+            let y = self.panel.frame.height - pt.y
+            if let s = self.model.sessionAt(yFromTop: y, height: self.panel.frame.height), s.done != nil {
+                self.model.dismiss(s.id)
+                self.refresh()
+            }
+        }
+        panel.contentView = host
         model.floating = defaults.bool(forKey: "floating") && floatAt != nil
         model.onDrag = { [weak self] moving in self?.drag(moving) }
+        model.onDismiss = { [weak self] in self?.refresh() }
 
         status.button?.image = Self.glyph()
         status.button?.appearsDisabled = hidden
@@ -503,10 +788,13 @@ final class Island: NSObject, NSMenuDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.model.now = Date(); self?.refresh()
         }
-        // Fare adanın üstündeyse liste açılır; ayrılınca kapanır. Sürüklerken açılmaz.
-        Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+        // Fare adanın üstündeyse liste açılır ve biten satırda × görünür; ayrılınca kapanır. Sürüklerken açılmaz.
+        Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
             guard let self, self.dragOrigin == nil else { return }
-            let over = self.panel.isVisible && NSMouseInRect(NSEvent.mouseLocation, self.panel.frame, false)
+            let mouse = NSEvent.mouseLocation
+            let over = self.panel.isVisible && NSMouseInRect(mouse, self.panel.frame, false)
+            let hovered = over ? self.model.sessionAt(yFromTop: self.panel.frame.maxY - mouse.y, height: self.panel.frame.height)?.id : nil
+            if hovered != self.model.hoveredID { self.model.hoveredID = hovered }
             guard over != self.model.expanded else { return }
             if over { self.model.sessions.keys.forEach { self.model.fill($0) } }
             self.model.expanded = over; self.refresh()
@@ -546,7 +834,7 @@ final class Island: NSObject, NSMenuDelegate {
         }
         if model.topInset != 0 { model.topInset = 0 }
         let size = model.islandSize(notch: 0, inset: 0)
-        let up = model.expanded && top.y - size.height < screen.visibleFrame.minY
+        let up = (model.expanded || model.showingPreview) && top.y - size.height < screen.visibleFrame.minY
         if model.upward != up { model.upward = up }
         return NSRect(x: top.x - size.width / 2, y: up ? top.y - 32 : top.y - size.height, width: size.width, height: size.height)
     }
@@ -712,7 +1000,20 @@ enum Chime {
         let view = VStack(spacing: 24) {
             IslandView(model: model("Düzenliyor · main.swift", done: false, inset: 0)).frame(width: 340, height: 32)
             IslandView(model: model("Çalıştırıyor · Build the app", done: false, inset: 0, source: .agy)).frame(width: 340, height: 32)
-            IslandView(model: model("Bitti", done: true, inset: 0)).frame(width: 340, height: 32)
+            IslandView(model: {
+                let m = model("Bitti", done: true, inset: 0, source: .agy)
+                m.sessions["a"]!.title = "Oyun Güncellemesi"
+                m.announced = "a"; m.announcedAt = t - 2
+                m.previewID = "a"; m.previewAt = t - 2; m.recording = true
+                m.previewFull = "Hepsini kuruşu kuruşuna işledim ve yeni notu da açtım."
+                m.previewWords = m.previewFull.split(separator: " ").map(String.init)
+                return m
+            }()).frame(width: 400, height: 32 + 32)
+            IslandView(model: {
+                let m = model("Bitti", done: true, inset: 0)
+                m.hoveredID = "a"
+                return m
+            }()).frame(width: 340, height: 32)
             IslandView(model: model("Çalıştırıyor · Build the app", done: false, inset: 32)).frame(width: 340, height: 64)
             IslandView(model: {
                 let m = model("Düzenliyor · main.swift", done: false, inset: 0)
@@ -728,7 +1029,7 @@ enum Chime {
                     let m = model("Düzenliyor · main.swift", done: false, inset: 0)
                     m.sessions["b"] = .init(label: "Çalıştırıyor · Render", project: "psyleri", start: t - 400, updated: t, id: "b", title: "psyleri önizleme")
                     m.sessions["c"] = .init(label: "Bitti", project: "Houra", start: t - 900, updated: t - 60, done: t - 60, id: "c", title: "Houra esneme")
-                    m.floating = true; m.expanded = true; m.upward = up
+                    m.floating = true; m.expanded = true; m.upward = up; m.hoveredID = "c"
                     return m
                 }()).frame(width: 400, height: 32 + 5 + 3 * 26 + 6)
             }
