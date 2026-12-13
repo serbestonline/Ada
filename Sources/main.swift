@@ -297,9 +297,10 @@ final class Model: ObservableObject {
         var name: String { title ?? (project.isEmpty ? (source == .agy ? "Gemini" : "Claude") : project) }
     }
 
-    static let previewDelay: TimeInterval = 0.22         // "Bitti" görünsün, hemen ardından kelimeler aksın
-    static let previewWordInterval: TimeInterval = 0.08  // ~12,5 kelime/sn
-    static let previewHold: TimeInterval = 4.5           // cümle tamamlandıktan sonra ekranda kalma süresi
+    static let previewDelay: TimeInterval = 0.12         // bant açılırken kısa nefes
+    static let previewFadeIn: TimeInterval = 0.45        // yumuşak fade-in süresi
+    static let previewHold: TimeInterval = 4.5           // okuma beklemesi
+    static let previewFadeOut: TimeInterval = 0.35       // kapanmadan önce yumuşak fade-out
 
     @Published var sessions: [String: Session] = [:]
     @Published var now = Date()
@@ -319,37 +320,45 @@ final class Model: ObservableObject {
     var announcedAt = Date.distantPast
 
     var previewID: String?                           // bitiş sonrası ilk cümle önizlemesi gösterilen oturum
-    var previewWords: [String] = []
     var previewFull = ""
     var previewAt = Date.distantPast
 
     enum Headline { case session(Session), count(Int), none }
 
-    /// Önizleme toplam süresi: kısa bekleme + kelime akışı + okuma beklemesi.
+    /// Önizleme toplam süresi: kısa bekleme + fade-in + okuma beklemesi + fade-out.
     var previewDuration: TimeInterval {
-        previewWords.isEmpty ? 0 : Self.previewDelay + Double(previewWords.count) * Self.previewWordInterval + Self.previewHold
+        previewFull.isEmpty ? 0 : Self.previewDelay + Self.previewFadeIn + Self.previewHold + Self.previewFadeOut
     }
 
     /// Biten sohbetin üst satırda kalma süresi: önizleme varsa önizleme bitene dek sürer.
     var announceDuration: TimeInterval {
-        previewID == announced && !previewWords.isEmpty ? max(Ada.announceFor, previewDuration) : Ada.announceFor
+        previewID == announced && !previewFull.isEmpty ? max(Ada.announceFor, previewDuration) : Ada.announceFor
     }
 
     /// Üst satırın altında ilk cümle önizleme bandı açık mı?
     var showingPreview: Bool {
         if expanded && !extra.isEmpty { return false }
-        guard let pid = previewID, !previewWords.isEmpty,
+        guard let pid = previewID, !previewFull.isEmpty,
               now.timeIntervalSince(previewAt) < previewDuration,
               case .session(let s) = headline, s.id == pid, s.done != nil else { return false }
         return true
     }
 
-    /// Önizleme bandının o andaki kelime kelime açılmış metni.
-    func previewText(at date: Date) -> String {
-        let dt = date.timeIntervalSince(previewAt) - Self.previewDelay
-        guard dt >= 0, !previewWords.isEmpty else { return "" }
-        let count = min(previewWords.count, Int(dt / Self.previewWordInterval) + 1)
-        return previewWords.prefix(count).joined(separator: " ")
+    /// Önizleme metninin o andaki fade-in / fade-out opaklığı (0...1).
+    func previewOpacity(at date: Date) -> Double {
+        guard !previewFull.isEmpty else { return 0 }
+        let dt = date.timeIntervalSince(previewAt)
+        let fadeInEnd = Self.previewDelay + Self.previewFadeIn
+        let holdEnd = fadeInEnd + Self.previewHold
+        let total = holdEnd + Self.previewFadeOut
+        if dt <= Self.previewDelay || dt >= total { return 0 }
+        if dt < fadeInEnd {
+            let x = (dt - Self.previewDelay) / Self.previewFadeIn
+            return x * x * (3 - 2 * x)
+        }
+        if dt <= holdEnd { return 1 }
+        let x = (total - dt) / Self.previewFadeOut
+        return x * x * (3 - 2 * x)
     }
 
     /// Tam cümleye göre önizleme bandının sabit yüksekliği (kelime aktıkça pencere zıplamasın).
@@ -404,7 +413,7 @@ final class Model: ObservableObject {
     func dismiss(_ id: String) {
         sessions[id] = nil
         if announced == id { announced = nil; announcedAt = .distantPast }
-        if previewID == id { previewID = nil; previewWords = []; previewFull = ""; previewAt = .distantPast }
+        if previewID == id { previewID = nil; previewFull = ""; previewAt = .distantPast }
         if hoveredID == id { hoveredID = nil }
         if selectedID == id { selectedID = nil }
         save()
@@ -455,10 +464,9 @@ final class Model: ObservableObject {
             if let text = (info["preview"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
                 previewID = id
                 previewFull = text
-                previewWords = text.split(separator: " ").map(String.init)
                 previewAt = t
             } else {
-                previewID = nil; previewWords = []; previewFull = ""; previewAt = .distantPast
+                previewID = nil; previewFull = ""; previewAt = .distantPast
             }
             fill(id)                                 // sohbetin adı ilk turdan sonra konur
             Chime.play()
@@ -467,7 +475,7 @@ final class Model: ObservableObject {
             guard var s = sessions[id], s.done == nil else { return }
             s.done = t; s.updated = t; s.label = T("Durduruldu", "Stopped")
             sessions[id] = s
-            if previewID == id { previewID = nil; previewWords = []; previewFull = ""; previewAt = .distantPast }
+            if previewID == id { previewID = nil; previewFull = ""; previewAt = .distantPast }
             fill(id)
         case "SessionEnd":
             // Kullanıcı elle kapatmadıkça biten oturum listeden silinmez; yalnız hala çalışıyorsa bitmiş sayılır.
@@ -476,7 +484,7 @@ final class Model: ObservableObject {
                 sessions[id] = s
             }
         default:
-            if previewID == id { previewID = nil; previewWords = []; previewFull = ""; previewAt = .distantPast }
+            if previewID == id { previewID = nil; previewFull = ""; previewAt = .distantPast }
             if event == "UserPromptSubmit" || sessions[id]?.done != nil || sessions[id] == nil {
                 let old = sessions[id]
                 sessions[id] = Session(label: label, project: project, start: t, updated: t, done: nil,
@@ -701,19 +709,20 @@ struct IslandView: View {
         }
     }
 
-    /// Bitiş sonrası cevabın ilk cümlesi: ayrı bir alt (veya kapsül alttaysa üst) satırda kelime kelime hızlıca akar.
+    /// Bitiş sonrası cevabın ilk cümlesi: ayrı bir alt (veya kapsül alttaysa üst) satırda yumuşak fade-in ile belirip kapanır.
     private func previewBand(for s: Model.Session) -> some View {
         let divider = Rectangle().fill(.white.opacity(0.12)).frame(height: 1).padding(.horizontal, 8)
         return VStack(alignment: .leading, spacing: 0) {
             if !model.upward { divider.padding(.bottom, 5) }
-            TimelineView(.periodic(from: .now, by: 0.04)) { ctx in
-                let text = model.previewText(at: model.recording ? model.now : ctx.date)
-                Text(text.isEmpty ? " " : text)
+            TimelineView(.periodic(from: .now, by: 1.0 / 60.0)) { ctx in
+                let opacity = model.previewOpacity(at: model.recording ? model.now : ctx.date)
+                Text(model.previewFull)
                     .font(.system(size: 12.5, weight: .regular))
                     .foregroundColor(.white.opacity(0.80))
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .opacity(opacity)
             }
             .padding(.horizontal, 8)
             .padding(.bottom, model.upward ? 5 : 8)
@@ -1095,7 +1104,6 @@ enum Chime {
                 m.announced = "a"; m.announcedAt = t - 2
                 m.previewID = "a"; m.previewAt = t - 2; m.recording = true
                 m.previewFull = "Hepsini kuruşu kuruşuna işledim ve yeni notu da açtım."
-                m.previewWords = m.previewFull.split(separator: " ").map(String.init)
                 return m
             }()).frame(width: 340, height: 32 + 49)
             IslandView(model: {
