@@ -13,7 +13,6 @@ enum Ada {
     static let claude = "com.anthropic.claudefordesktop"
     static let gemini = "com.google.GeminiMacOS"
     static let announceFor: TimeInterval = 4      // biten oturum adanın en üstünde bu kadar duyurulur
-    static let listedFor: TimeInterval = 12 * 3600    // açılan listede bundan eski oturumlar görünmez
     /// Etiket dili: ADA_LANG ya da sistem dili; Türkçe dışında İngilizce.
     static var turkish = (ProcessInfo.processInfo.environment["ADA_LANG"] ?? Locale.preferredLanguages.first ?? "en").hasPrefix("tr")
     static let staleAfter: TimeInterval = 600    // shortcut: Esc ile kesilen turda Stop gelmez, ada 10 dk sonra son "Bitti"ye döner
@@ -288,9 +287,9 @@ enum Hook {
 // MARK: - Durum
 
 final class Model: ObservableObject {
-    enum Source: String { case claude, agy }
+    enum Source: String, Codable { case claude, agy }
 
-    struct Session {
+    struct Session: Codable {
         var label: String; var project: String; var start: Date; var updated: Date; var done: Date?
         var id = "", title: String? = nil, localID: String? = nil, source: Source = .claude
         /// Masaüstündeki sohbetin adı; terminal oturumunda klasörün adı.
@@ -357,7 +356,7 @@ final class Model: ObservableObject {
         guard showingPreview else { return 0 }
         let font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
         let rect = (previewFull as NSString).boundingRect(
-            with: NSSize(width: 364, height: 100),
+            with: NSSize(width: 304, height: 100),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: font])
         let lines = min(2, max(1, Int(ceil(rect.height / 16.0))))
@@ -380,12 +379,25 @@ final class Model: ObservableObject {
         return .none
     }
 
-    /// Üzerine gelince açılan liste: tek satırda görünmeyen çalışan oturumlar, sonra son 12 saatte bitenler, en yeni üstte.
+    /// Üzerine gelince açılan liste: tek satırda görünmeyen çalışan oturumlar, sonra kullanıcı kapatana kadar bekleyen tüm bitenler, en yeni üstte.
     var extra: [Session] {
         var shownID: String?
         if case .session(let s) = headline { shownID = s.id }
-        let done = sessions.values.filter { $0.done != nil && $0.id != shownID && now.timeIntervalSince($0.updated) < Ada.listedFor }
-        return live.filter { $0.id != shownID } + done.sorted { $0.done! > $1.done! }.prefix(5)
+        let done = sessions.values.filter { $0.done != nil && $0.id != shownID }
+        return live.filter { $0.id != shownID } + done.sorted { $0.done! > $1.done! }
+    }
+
+    private static let savedKey = "savedSessions"
+
+    func loadSaved() {
+        guard let data = UserDefaults.standard.data(forKey: Self.savedKey),
+              let decoded = try? JSONDecoder().decode([String: Session].self, from: data) else { return }
+        sessions = decoded
+    }
+
+    func save() {
+        guard !recording, let data = try? JSONEncoder().encode(sessions) else { return }
+        UserDefaults.standard.set(data, forKey: Self.savedKey)
     }
 
     func dismiss(_ id: String) {
@@ -394,6 +406,7 @@ final class Model: ObservableObject {
         if previewID == id { previewID = nil; previewWords = []; previewFull = ""; previewAt = .distantPast }
         if hoveredID == id { hoveredID = nil }
         if selectedID == id { selectedID = nil }
+        save()
         now = Date()
     }
 
@@ -456,7 +469,11 @@ final class Model: ObservableObject {
             if previewID == id { previewID = nil; previewWords = []; previewFull = ""; previewAt = .distantPast }
             fill(id)
         case "SessionEnd":
-            dismiss(id)
+            // Kullanıcı elle kapatmadıkça biten oturum listeden silinmez; yalnız hala çalışıyorsa bitmiş sayılır.
+            if var s = sessions[id], s.done == nil {
+                s.done = t; s.updated = t; s.label = T("Bitti", "Done")
+                sessions[id] = s
+            }
         default:
             if previewID == id { previewID = nil; previewWords = []; previewFull = ""; previewAt = .distantPast }
             if event == "UserPromptSubmit" || sessions[id]?.done != nil || sessions[id] == nil {
@@ -469,26 +486,31 @@ final class Model: ObservableObject {
             }
             if sessions[id]?.title == nil { fill(id) }
         }
+        save()
         now = t
     }
 
+    /// Genişlik her durumda sabit kalır; liste veya önizleme açıldığında ada yalnızca dikey genişler.
     func islandSize(notch: CGFloat, inset: CGFloat) -> CGSize {
+        let w = max(340, notch + 60)
         let more = expanded ? CGFloat(extra.count) : 0
         if more > 0 {
-            return CGSize(width: max(400, notch + 60), height: inset + 32 + 5 + more * Self.rowHeight + 6)
+            return CGSize(width: w, height: inset + 32 + 5 + more * Self.rowHeight + 6)
         }
         if showingPreview {
-            return CGSize(width: max(400, notch + 60), height: inset + 32 + previewHeight)
+            return CGSize(width: w, height: inset + 32 + previewHeight)
         }
-        return CGSize(width: max(340, notch + 60), height: inset + 32)
+        return CGSize(width: w, height: inset + 32)
     }
 
     func fill(_ id: String) {
         guard let source = sessions[id]?.source else { return }
         let i = source == .agy ? Desktop.agyInfo(id) : Desktop.info(id)
         guard let i else { return }
-        if let title = i.title, !title.isEmpty { sessions[id]?.title = title }
-        sessions[id]?.localID = i.localID
+        var changed = false
+        if let title = i.title, !title.isEmpty, sessions[id]?.title != title { sessions[id]?.title = title; changed = true }
+        if sessions[id]?.localID != i.localID { sessions[id]?.localID = i.localID; changed = true }
+        if changed { save() }
     }
 }
 
@@ -794,9 +816,11 @@ final class Island: NSObject, NSMenuDelegate {
             }
         }
         panel.contentView = host
+        model.loadSaved()
         model.floating = defaults.bool(forKey: "floating") && floatAt != nil
         model.onDrag = { [weak self] moving in self?.drag(moving) }
         model.onDismiss = { [weak self] in self?.refresh() }
+        refresh()
 
         status.button?.image = Self.glyph()
         status.button?.appearsDisabled = hidden
@@ -1029,7 +1053,7 @@ enum Chime {
                 m.previewFull = "Hepsini kuruşu kuruşuna işledim ve yeni notu da açtım."
                 m.previewWords = m.previewFull.split(separator: " ").map(String.init)
                 return m
-            }()).frame(width: 400, height: 32 + 32)
+            }()).frame(width: 340, height: 32 + 49)
             IslandView(model: {
                 let m = model("Bitti", done: true, inset: 0)
                 m.hoveredID = "a"
@@ -1043,7 +1067,7 @@ enum Chime {
                                         id: "b", title: "Gemini API ADA Entegrasyonu", source: .agy)
                 m.expanded = true; m.selectedID = "b"; m.hoveredID = "a"
                 return m
-            }()).frame(width: 400, height: 32 + 5 + 2 * Model.rowHeight + 6)
+            }()).frame(width: 340, height: 32 + 5 + 2 * Model.rowHeight + 6)
             // Kapsül: tek sohbet, fareyle aşağı açılan ve ekranın altında yukarı açılan liste.
             ForEach([false, true], id: \.self) { up in
                 IslandView(model: {
@@ -1052,7 +1076,7 @@ enum Chime {
                     m.sessions["c"] = .init(label: "Bitti", project: "Houra", start: t - 900, updated: t - 60, done: t - 60, id: "c", title: "Houra esneme")
                     m.floating = true; m.expanded = true; m.upward = up; m.selectedID = "b"; m.hoveredID = "c"
                     return m
-                }()).frame(width: 400, height: 32 + 5 + 3 * Model.rowHeight + 6)
+                }()).frame(width: 340, height: 32 + 5 + 3 * Model.rowHeight + 6)
             }
             IslandView(model: { let m = model("Bitti", done: true, inset: 0); m.floating = true; return m }()).frame(width: 340, height: 32)
         }.padding(24).background(Color(red: 0.02, green: 0.05, blue: 0.3))
