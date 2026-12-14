@@ -45,11 +45,28 @@ enum Hook {
         usleep(800_000)                          // ada dinlemeye başlamadan yayınlanan olay kaybolmasın
     }
 
+    /// Claude Code alt ajan kancalarını ayırır (ana sohbetin dışındaki alt ajanlar adaya düşmez).
+    static func isClaudeSubagent(_ j: [String: Any]) -> Bool {
+        if let aid = j["agent_id"] as? String, !aid.isEmpty { return true }
+        if let pid = j["parent_tool_use_id"] as? String, !pid.isEmpty { return true }
+        if let tp = j["transcript_path"] as? String, tp.contains("/subagents/") { return true }
+        return false
+    }
+
+    /// AGY kanca girdisinde alt ajan bilgisi varsa yakalar (veritabanı sorgusuna ek ilk savunma).
+    static func isAgySubagentPayload(_ j: [String: Any]) -> Bool {
+        if let pid = j["parentConversationId"] as? String, !pid.isEmpty { return true }
+        if let depth = j["nestingDepth"] as? Int, depth > 0 { return true }
+        if (j["isSubagent"] as? Bool) == true { return true }
+        return false
+    }
+
     static func run() {
         let data = FileHandle.standardInput.readDataToEndOfFile()
         guard let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let event = j["hook_event_name"] as? String,
-              let session = j["session_id"] as? String else { return }
+              let session = j["session_id"] as? String,
+              !isClaudeSubagent(j) else { return }
         ensureRunning()
         let project = URL(fileURLWithPath: j["cwd"] as? String ?? "").lastPathComponent
         var info: [String: Any] = ["event": event, "session": session, "label": label(event, j), "project": project, "source": "claude"]
@@ -70,7 +87,9 @@ enum Hook {
         let data = FileHandle.standardInput.readDataToEndOfFile()
         guard !event.isEmpty,
               let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let session = j["conversationId"] as? String, !session.isEmpty else { return }
+              let session = j["conversationId"] as? String, !session.isEmpty,
+              !isAgySubagentPayload(j),
+              !Desktop.isAgySubagent(session) else { return }
         ensureRunning()
         let workspaces = j["workspacePaths"] as? [String] ?? []
         let project = workspaces.first.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
@@ -281,6 +300,12 @@ enum Hook {
         precondition(firstSentence(from: "**Hepsini** [[Yapı Kredi Hesabı|hesaba]] işledim!\n\n- Madde 1") == "Hepsini hesaba işledim!")
         precondition(firstSentence(from: "Sürüm 1.5 yayında. Ayrıntılar aşağıda.") == "Sürüm 1.5 yayında.")
         precondition(firstSentence(from: "```\ncode\n```\nTamamlandı?") == "Tamamlandı?")
+        precondition(isClaudeSubagent(["agent_id": "a123"]))
+        precondition(isClaudeSubagent(["transcript_path": "/a/b/subagents/agent-1.jsonl"]))
+        precondition(!isClaudeSubagent(["session_id": "main", "transcript_path": "/a/b/main.jsonl"]))
+        precondition(isAgySubagentPayload(["parentConversationId": "parent-1"]))
+        precondition(isAgySubagentPayload(["nestingDepth": 1]))
+        precondition(!isAgySubagentPayload(["conversationId": "main", "nestingDepth": 0]))
         print("selftest ok")
     }
 }
@@ -402,7 +427,9 @@ final class Model: ObservableObject {
     func loadSaved() {
         guard let data = UserDefaults.standard.data(forKey: Self.savedKey),
               let decoded = try? JSONDecoder().decode([String: Session].self, from: data) else { return }
-        sessions = decoded
+        let filtered = decoded.filter { id, s in !(s.source == .agy && Desktop.isAgySubagent(id)) }
+        sessions = filtered
+        if filtered.count != decoded.count { save() }
     }
 
     func save() {
@@ -454,6 +481,11 @@ final class Model: ObservableObject {
         guard let event = info["event"] as? String, let id = info["session"] as? String else { return }
         let label = info["label"] as? String ?? "", project = info["project"] as? String ?? ""
         let source = Source(rawValue: info["source"] as? String ?? "") ?? sessions[id]?.source ?? .claude
+        // Alt ajan ilk olayda veritabanına yazılmadan önce sızdıysa sonraki olayda sessizce temizlenir.
+        if source == .agy && Desktop.isAgySubagent(id) {
+            if sessions[id] != nil { dismiss(id) }
+            return
+        }
         let t = Date()
         switch event {
         case "Stop":
@@ -534,6 +566,37 @@ enum Desktop {
     private static var paths: [String: URL] = [:]
     private static var missedAt: [String: Date] = [:] // kaydı bulunamayan oturum en çok 30 sn'de bir yeniden aranır
     private static var agyMissedAt: [String: Date] = [:]
+    private static var agySubagents: Set<String> = []
+
+    /// Verilen AGY oturumunun bir alt ajan olup olmadığını conversation_summaries.db içinden kontrol eder.
+    static func isAgySubagent(_ id: String) -> Bool {
+        if agySubagents.contains(id) { return true }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for path in agyDBs where FileManager.default.fileExists(atPath: path) {
+            var db: OpaquePointer?
+            guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+                if let db { sqlite3_close(db) }
+                continue
+            }
+            defer { sqlite3_close(db) }
+            sqlite3_busy_timeout(db, 100)
+            var stmt: OpaquePointer?
+            let sql = "SELECT nesting_depth, parent_conversation_id FROM conversation_summaries WHERE conversation_id = ? LIMIT 1"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { continue }
+            defer { sqlite3_finalize(stmt) }
+            _ = id.withCString { sqlite3_bind_text(stmt, 1, $0, -1, transient) }
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                let depth = sqlite3_column_int(stmt, 0)
+                let parent = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+                if depth > 0 || !parent.isEmpty {
+                    agySubagents.insert(id)
+                    return true
+                }
+                return false
+            }
+        }
+        return false
+    }
 
     static func info(_ cli: String) -> (title: String?, localID: String)? {
         // Yeni açılan sohbetin kaydına oturum kimliği biraz sonra yazılır; terminal oturumlarının hiç kaydı yoktur.
